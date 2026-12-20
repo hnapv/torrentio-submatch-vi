@@ -1,0 +1,58 @@
+name: Test and deploy Cloudflare Worker
+on:
+  push:
+    branches: [main]
+    paths:
+      - worker.js
+      - wrangler.jsonc
+      - .github/workflows/deploy.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: torrentio-submatch-vi-production
+  cancel-in-progress: false
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate addon and filters
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from "node:assert/strict";
+          import { readFile } from "node:fs/promises";
+          const src = await readFile("worker.js", "utf8");
+          const { default: worker, filterStreams, DEFAULT_CONFIG } = await import("data:text/javascript;base64," + Buffer.from(src).toString("base64"));
+          const env = { ADDON_TOKEN: "fixture-token", SUBSOURCE_API_KEY: "fixture-key" };
+          const req = path => worker.fetch(new Request("https://example.com/fixture-token" + path), env);
+          const config = { ...DEFAULT_CONFIG, seeders: 35, language: "en" };
+          const enc = Buffer.from(JSON.stringify(config)).toString("base64url");
+          const manifest = await (await req("/manifest.json")).json();
+          assert.ok(manifest.behaviorHints.configurable);
+          assert.match(manifest.description, /20 seeders/);
+          assert.match((await (await req("/cfg/" + enc + "/manifest.json")).json()).description, /35 seeders/);
+          const page = await (await req("/configure")).text();
+          assert.ok(!page.includes(env.SUBSOURCE_API_KEY));
+          new Function(page.match(/<script>([\s\S]*?)<\/script>/)[1]);
+          const release = "Example.Movie.2026.1080p.WEB-DL-GROUP";
+          const stream = { seeders: 20, name: "1080p", behaviorHints: { filename: release + ".mkv" } };
+          assert.equal(filterStreams([stream, { ...stream, seeders: 19 }], [release + ".srt"]).length, 1);
+          assert.equal(filterStreams([stream], [release + ".srt"], config).length, 0);
+          assert.equal((await worker.fetch(new Request("https://example.com/invalid/manifest.json"), env)).status, 404);
+          console.log("Addon checks passed");
+          NODE
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy --keep-vars
